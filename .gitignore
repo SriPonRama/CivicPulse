@@ -1,0 +1,82 @@
+# ==============================================================================
+# CivicPulse .gitignore
+# Confidentiality Policy: Never commit client datasets, PII, local databases,
+# credentials, or generated local reports containing customer records.
+# ==============================================================================
+
+# Data directories (keep directory structure via .gitkeep only)
+data/raw/*
+!data/raw/.gitkeep
+data/processed/*
+!data/processed/.gitkeep
+data/quarantine/*
+!data/quarantine/.gitkeep
+
+# Local analytical reports
+reports/*
+!reports/.gitkeep
+
+# Tabular, archive, columnar, and database files
+*.csv
+*.tsv
+*.xlsx
+*.xls
+*.xlsm
+*.parquet
+*.pq
+*.arrow
+*.ipc
+*.duckdb
+*.duckdb.wal
+*.duckdb.tmp
+*.db
+*.sqlite
+*.sqlite3
+*.zip
+*.tar
+*.gz
+*.7z
+*.rar
+
+# Credentials, secrets, and environment files
+*.pem
+*.key
+*.crt
+*.p12
+*.secret
+secrets.toml
+.streamlit/secrets.toml
+
+# Logs
+*.log
+logs/
+
+# Python virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Python bytecode, build, and test caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# OS and IDE files
+.DS_Store
+Thumbs.db
+Desktop.ini
+.idea/
+*.swp
+*.swo
+config.bat
+node_modules

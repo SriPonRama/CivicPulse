@@ -1,0 +1,24 @@
+# ==============================================================================
+# CivicPulse Docker Compose (Week 1 Environment Scaffolding)
+# Status: Scaffolding for future Streamlit analytical dashboard.
+# Note: `docker compose up` cannot serve the Streamlit UI yet because the
+# dashboard application has not been implemented in Week 1.
+# ==============================================================================
+
+services:
+  civicpulse:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: civicpulse-app
+    ports:
+      - "8501:8501"
+    volumes:
+      # Mount local data and reports at runtime; never commit or bake into image
+      - ./data:/app/data
+      - ./reports:/app/reports
+      - ./config:/app/config:ro
+    environment:
+      - PYTHONPATH=/app/src
+    # Default Week 1 verification command (override once Streamlit app is built):
+    command: ["pytest"]

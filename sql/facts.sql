@@ -1,0 +1,30 @@
+-- =============================================================================
+-- CivicPulse Fact Table (DuckDB)
+-- File: sql/facts.sql
+-- Status: PLANNED – Week 1 Documentation & Structure Only
+-- =============================================================================
+-- Purpose:
+--   Build the core ticket-level fact table (fact_tickets) from validated,
+--   PII-free Parquet records, enforcing business rules consistently.
+--
+-- Planned Implementation Sections:
+--   1. Qualifying Ticket Selection & Exclusions:
+--      - Exclude installation and billing tickets (BR-04).
+--      - Exclude TEST records (BR-05).
+--      - Standardize missing areas to 'Unallocated' (BR-06).
+--
+--   2. Multi-Channel Deduplication:
+--      - Collapse tickets logged by the same customer across two channels
+--        within a 1-hour window into one deterministic ticket (BR-07).
+--
+--   3. Repeat Complaint Identification:
+--      - Flag repeat complaints where the same customer_id (BR-08) reports
+--        the same fault group (BR-03) within a 7-day inclusive window (BR-02).
+--      - Pending D001 (RESOLVED vs CLOSED clock), D004 (provisional FTR window),
+--        and D005 (area-wide outage treatment).
+--
+--   4. Time Separation & Technician Visits:
+--      - Separate active resolution duration from customer waiting duration
+--        (BR-11), subject to AWAITING CUSTOMER history availability (D003).
+--      - Retain technician visit counts per ticket and repeat flag linkage.
+-- =============================================================================

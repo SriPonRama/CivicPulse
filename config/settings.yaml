@@ -1,0 +1,32 @@
+# CivicPulse Configuration (Week 1 Foundation)
+# Status: Initial configuration template.
+# Source-specific column mappings and unresolved business parameters are
+# pending dataset inspection and client confirmation (see docs/decision_log.md).
+
+project:
+  name: "CivicPulse"
+  phase: "Phase 1 - Data Foundation and Service Analytics"
+  client: "Tarang Broadband Private Limited"
+  reporting_period:
+    start: "2025-11-01"
+    end: "2026-10-31"
+    expected_monthly_files: 12
+
+paths:
+  raw_dir: "data/raw"
+  processed_dir: "data/processed"
+  quarantine_dir: "data/quarantine"
+  reports_dir: "reports"
+  sql_dir: "sql"
+  analytics_db: "data/processed/civicpulse.duckdb"
+
+business_rules:
+  repeat_window_days: 7 # Inclusive 7-day window; provisional reporting pending D004
+  duplicate_channel_window_minutes: 60
+  unallocated_area_label: "Unallocated"
+  resolution_timestamp_mode: "PENDING" # See D001 (RESOLVED vs CLOSED)
+  outage_exclusion_mode: "PENDING"     # See D005 (Area-wide outage treatment)
+
+privacy:
+  exclude_pii_outside_raw: true
+  analytical_customer_key: "customer_id"
