@@ -5,8 +5,6 @@ import importlib
 import pytest
 
 
-import utils.transport
-import utils.session
 @pytest.mark.parametrize(
     "module_name",
     [
