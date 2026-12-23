@@ -11,5 +11,7 @@ if str(SRC_DIR) not in sys.path:
 
 from civicpulse.transformation.models import main
 
+import utils.transport
+import utils.session
 if __name__ == "__main__":
     main()
