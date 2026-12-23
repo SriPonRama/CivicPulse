@@ -6,6 +6,7 @@ from pathlib import Path
 
 import duckdb
 import pandas as pd
+import pytest
 
 from civicpulse.ingestion.loader import get_table_row_counts
 from civicpulse.ingestion.orchestrator import (
@@ -112,7 +113,9 @@ def _create_twelve_month_fixtures(
     return files
 
 
-def _snapshot_business_tables(db_path: Path) -> tuple[list[tuple[object, ...]], list[tuple[object, ...]]]:
+def _snapshot_business_tables(
+    db_path: Path,
+) -> tuple[list[tuple[object, ...]], list[tuple[object, ...]]]:
     with duckdb.connect(str(db_path), read_only=True) as conn:
         clean_rows = conn.execute(
             """
@@ -134,8 +137,23 @@ def _snapshot_business_tables(db_path: Path) -> tuple[list[tuple[object, ...]], 
     return clean_rows, quarantine_rows
 
 
-def test_a_arbitrary_order_forward_vs_reverse_produces_equivalent_records(tmp_path: Path) -> None:
-    """Test A: Loading 12 months in forward vs reverse order yields equivalent business records."""
+def _per_month_counts(db_path: Path) -> list[tuple[str, int]]:
+    with duckdb.connect(str(db_path), read_only=True) as conn:
+        return [
+            (str(month), int(cnt))
+            for month, cnt in conn.execute(
+                """
+                SELECT ticket_month, COUNT(*)
+                FROM tickets_clean
+                GROUP BY ticket_month
+                ORDER BY ticket_month
+                """
+            ).fetchall()
+        ]
+
+
+def test_a_twelve_months_and_forward_vs_reverse_equivalence(tmp_path: Path) -> None:
+    """Criteria A, B, C: 12 months represented once; forward == reverse; zero duplicate keys."""
     raw_dir = tmp_path / "raw"
     forward_files = _create_twelve_month_fixtures(raw_dir)
     reverse_files = list(reversed(forward_files))
@@ -156,18 +174,87 @@ def test_a_arbitrary_order_forward_vs_reverse_produces_equivalent_records(tmp_pa
         quarantine_dir=tmp_path / "rev" / "quarantine",
     )
 
-    assert len(fwd_summary.months_succeeded) == 12
-    assert len(rev_summary.months_succeeded) == 12
+    # Criterion A: all 12 months represented once in summary, clean table, run_log, and orchestration_run_log
+    assert fwd_summary.months_succeeded == EXPECTED_REPORTING_MONTHS
+    assert rev_summary.months_succeeded == EXPECTED_REPORTING_MONTHS
     assert fwd_summary.missing_reporting_months == ()
     assert rev_summary.missing_reporting_months == ()
+
+    # Criterion B: forward vs reverse counts, per-month counts, distinct keys, and table contents match
     assert fwd_summary.total_clean_rows_in_db == rev_summary.total_clean_rows_in_db == 24
     assert fwd_summary.total_quarantine_rows_in_db == rev_summary.total_quarantine_rows_in_db == 7
-
+    assert _per_month_counts(fwd_db) == _per_month_counts(rev_db)
+    assert len(_per_month_counts(fwd_db)) == 12
     assert _snapshot_business_tables(fwd_db) == _snapshot_business_tables(rev_db)
+
+    for db_path in (fwd_db, rev_db):
+        with duckdb.connect(str(db_path), read_only=True) as conn:
+            # Criterion A database checks
+            clean_months = tuple(
+                row[0]
+                for row in conn.execute(
+                    "SELECT DISTINCT ticket_month FROM tickets_clean ORDER BY ticket_month"
+                ).fetchall()
+            )
+            assert clean_months == EXPECTED_REPORTING_MONTHS
+
+            run_log_count, distinct_files, sum_loaded = conn.execute(
+                "SELECT COUNT(*), COUNT(DISTINCT source_file), SUM(rows_loaded) FROM run_log"
+            ).fetchone()
+            assert int(run_log_count) == 12
+            assert int(distinct_files) == 12
+
+            orch_success_months = tuple(
+                row[0]
+                for row in conn.execute(
+                    """
+                    SELECT reporting_month
+                    FROM orchestration_run_log
+                    WHERE status = 'SUCCESS'
+                    ORDER BY reporting_month
+                    """
+                ).fetchall()
+            )
+            assert orch_success_months == EXPECTED_REPORTING_MONTHS
+
+            # Criterion C: explicit duplicate-key SQL check, distinct key equality, and PK constraint
+            dup_rows = conn.execute(
+                """
+                SELECT ticket_id, COUNT(*)
+                FROM tickets_clean
+                GROUP BY ticket_id
+                HAVING COUNT(*) > 1
+                """
+            ).fetchall()
+            assert dup_rows == []
+
+            total_rows, distinct_keys = conn.execute(
+                "SELECT COUNT(*), COUNT(DISTINCT ticket_id) FROM tickets_clean"
+            ).fetchone()
+            assert int(total_rows) == int(distinct_keys) == int(sum_loaded) == 24
+
+            pk_constraints = conn.execute(
+                """
+                SELECT constraint_type, constraint_column_names
+                FROM duckdb_constraints()
+                WHERE table_name = 'tickets_clean' AND constraint_type = 'PRIMARY KEY'
+                """
+            ).fetchall()
+            assert pk_constraints == [("PRIMARY KEY", ["ticket_id"])]
+
+        # Verify the PRIMARY KEY constraint actively rejects duplicate inserts at DB level.
+        with duckdb.connect(str(db_path)) as conn:
+            with pytest.raises(duckdb.ConstraintException):
+                conn.execute(
+                    """
+                    INSERT INTO tickets_clean
+                    SELECT * FROM tickets_clean LIMIT 1
+                    """
+                )
 
 
 def test_b_repeat_loading_same_month_creates_no_duplicate_business_records(tmp_path: Path) -> None:
-    """Test B: Re-running the same month (default skip and explicit reload) creates zero duplicates."""
+    """Criteria A & C: Re-running the same month (skip and reload) creates zero duplicates."""
     files = _create_twelve_month_fixtures(tmp_path / "raw")[:2]
     db_path = tmp_path / "civicpulse.duckdb"
     processed_dir = tmp_path / "processed"
@@ -201,9 +288,15 @@ def test_b_repeat_loading_same_month_creates_no_duplicate_business_records(tmp_p
     assert third_reload.total_clean_rows_in_db == first.total_clean_rows_in_db
     assert get_table_row_counts(db_path=db_path) == (2, 0)
 
+    with duckdb.connect(str(db_path), read_only=True) as conn:
+        dup_rows = conn.execute(
+            "SELECT ticket_id, COUNT(*) FROM tickets_clean GROUP BY ticket_id HAVING COUNT(*) > 1"
+        ).fetchall()
+        assert dup_rows == []
+
 
 def test_c_duplicate_month_inputs_are_handled_safely_and_transparently(tmp_path: Path) -> None:
-    """Test C: Duplicate monthly inputs in a batch are detected via data fields and skipped cleanly."""
+    """Criterion C: Duplicate monthly inputs in a batch are skipped without loading as separate months."""
     raw_dir = tmp_path / "raw"
     files = _create_twelve_month_fixtures(raw_dir)[:2]
 
@@ -262,61 +355,124 @@ def test_d_row_reconciliation_holds_for_every_loaded_file(tmp_path: Path) -> Non
     assert summary.total_rows_set_aside == summary.total_quarantine_rows_in_db
 
 
-def test_e_duplicate_business_keys_across_different_monthly_files(tmp_path: Path) -> None:
-    """Test E: Primary key uniqueness on ticket_id is preserved across different monthly files."""
+def test_e_cross_month_ticket_id_collisions_blocked_and_distinguished(tmp_path: Path) -> None:
+    """
+    Regression test for Section 4: Both exact duplicates and conflicting duplicates across
+    different monthly files must block the incoming file before loader.py runs, distinguish
+    both collision types, preserve all prior records, and avoid corrupting row reconciliation.
+    """
     raw_dir = tmp_path / "raw"
     raw_dir.mkdir(parents=True, exist_ok=True)
 
     nov_file = raw_dir / "TB_tickets_2025_11.csv"
-    dec_file = raw_dir / "TB_tickets_2025_12.csv"
+    dec_exact_file = raw_dir / "TB_tickets_2025_12.csv"
+    jan_conflict_file = raw_dir / "TB_tickets_2026_01.csv"
+    feb_mixed_file = raw_dir / "TB_tickets_2026_02.csv"
 
     pd.DataFrame(
         [
-            _make_ticket_row("SYN_SHARED_001", "29-11-2025 10:00", state="OPEN"),
-            _make_ticket_row("SYN_NOV_ONLY", "25-11-2025 11:00"),
+            _make_ticket_row("SYN_SHARED_EXACT", "25-11-2025 10:00", "25-11-2025 12:00", state="CLOSED"),
+            _make_ticket_row("SYN_SHARED_CONFLICT", "29-11-2025 10:00", "", state="OPEN"),
         ]
     ).to_csv(nov_file, index=False)
+
+    # Exact duplicate of SYN_SHARED_EXACT (even with PII differences, business row matches identically).
     pd.DataFrame(
         [
-            _make_ticket_row("SYN_SHARED_001", "01-12-2025 10:00", "01-12-2025 12:00", state="CLOSED"),
-            _make_ticket_row("SYN_DEC_ONLY", "05-12-2025 11:00"),
+            _make_ticket_row("SYN_SHARED_EXACT", "25-11-2025 10:00", "25-11-2025 12:00", state="CLOSED"),
+            _make_ticket_row("SYN_DEC_NEW", "05-12-2025 11:00", "", state="OPEN"),
         ]
-    ).to_csv(dec_file, index=False)
+    ).to_csv(dec_exact_file, index=False)
 
-    fwd_db = tmp_path / "fwd.duckdb"
-    rev_db = tmp_path / "rev.duckdb"
+    # Conflicting record for SYN_SHARED_CONFLICT (state changed from OPEN to CLOSED).
+    pd.DataFrame(
+        [
+            _make_ticket_row("SYN_SHARED_CONFLICT", "01-01-2026 10:00", "01-01-2026 14:00", state="CLOSED"),
+            _make_ticket_row("SYN_JAN_NEW", "08-01-2026 09:00", "", state="OPEN"),
+        ]
+    ).to_csv(jan_conflict_file, index=False)
 
-    fwd_summary = ingest_twelve_months(
-        files=[nov_file, dec_file],
-        db_path=fwd_db,
-        processed_dir=tmp_path / "fwd_p",
-        quarantine_dir=tmp_path / "fwd_q",
+    # Mixed file containing both an exact duplicate and a conflicting duplicate.
+    pd.DataFrame(
+        [
+            _make_ticket_row("SYN_SHARED_EXACT", "25-11-2025 10:00", "25-11-2025 12:00", state="CLOSED"),
+            _make_ticket_row("SYN_SHARED_CONFLICT", "29-11-2025 10:00", "", state="CLOSED"),
+            _make_ticket_row("SYN_FEB_NEW", "12-02-2026 09:00", "", state="OPEN"),
+        ]
+    ).to_csv(feb_mixed_file, index=False)
+
+    db_path = tmp_path / "civicpulse.duckdb"
+    processed_dir = tmp_path / "processed"
+    quarantine_dir = tmp_path / "quarantine"
+
+    # Load November cleanly first.
+    nov_summary = ingest_twelve_months(
+        files=[nov_file],
+        db_path=db_path,
+        processed_dir=processed_dir,
+        quarantine_dir=quarantine_dir,
     )
-    rev_summary = ingest_twelve_months(
-        files=[dec_file, nov_file],
-        db_path=rev_db,
-        processed_dir=tmp_path / "rev_p",
-        quarantine_dir=tmp_path / "rev_q",
+    assert nov_summary.months_succeeded == ("2025-11",)
+    assert nov_summary.total_clean_rows_in_db == 2
+
+    # Run December (exact duplicate), January (conflict), and February (mixed).
+    collision_summary = ingest_twelve_months(
+        files=[
+            MonthlyFileSpec(path=dec_exact_file, reporting_month="2025-12"),
+            MonthlyFileSpec(path=jan_conflict_file, reporting_month="2026-01"),
+            MonthlyFileSpec(path=feb_mixed_file, reporting_month="2026-02"),
+        ],
+        db_path=db_path,
+        processed_dir=processed_dir,
+        quarantine_dir=quarantine_dir,
     )
 
-    assert fwd_summary.cross_file_duplicate_keys_overwritten == 1
-    assert rev_summary.cross_file_duplicate_keys_overwritten == 1
-    assert _snapshot_business_tables(fwd_db) == _snapshot_business_tables(rev_db)
+    assert collision_summary.months_succeeded == ()
+    assert collision_summary.months_failed == ("2025-12", "2026-01", "2026-02")
+    assert collision_summary.total_exact_duplicate_keys_blocked == 2
+    assert collision_summary.total_conflicting_duplicate_keys_blocked == 2
+    assert "2025-12" in collision_summary.missing_reporting_months
+    assert "2026-01" in collision_summary.missing_reporting_months
+    assert "2026-02" in collision_summary.missing_reporting_months
 
-    with duckdb.connect(str(fwd_db), read_only=True) as conn:
-        total_rows, distinct_keys = conn.execute(
-            "SELECT COUNT(*), COUNT(DISTINCT ticket_id) FROM tickets_clean"
+    by_month = {r.reporting_month: r for r in collision_summary.results}
+    assert by_month["2025-12"].exact_duplicate_keys == ("SYN_SHARED_EXACT",)
+    assert by_month["2025-12"].conflicting_duplicate_keys == ()
+    assert "exact_duplicates=1" in (by_month["2025-12"].error_message or "")
+
+    assert by_month["2026-01"].exact_duplicate_keys == ()
+    assert by_month["2026-01"].conflicting_duplicate_keys == ("SYN_SHARED_CONFLICT",)
+    assert "conflicting_duplicates=1" in (by_month["2026-01"].error_message or "")
+
+    assert by_month["2026-02"].exact_duplicate_keys == ("SYN_SHARED_EXACT",)
+    assert by_month["2026-02"].conflicting_duplicate_keys == ("SYN_SHARED_CONFLICT",)
+    assert "exact_duplicates=1" in (by_month["2026-02"].error_message or "")
+    assert "conflicting_duplicates=1" in (by_month["2026-02"].error_message or "")
+
+    # Verify November's original rows and run_log are 100% preserved and zero partial rows entered DB.
+    with duckdb.connect(str(db_path), read_only=True) as conn:
+        run_log_count, sum_loaded = conn.execute(
+            "SELECT COUNT(*), SUM(rows_loaded) FROM run_log"
         ).fetchone()
-        shared_state = conn.execute(
-            "SELECT state FROM tickets_clean WHERE ticket_id = 'SYN_SHARED_001'"
-        ).fetchone()[0]
+        assert int(run_log_count) == 1
+        assert int(sum_loaded) == 2
 
-    assert total_rows == distinct_keys == 3
-    assert shared_state == "CLOSED"
+        clean_rows = conn.execute(
+            "SELECT ticket_id, state, source_file FROM tickets_clean ORDER BY ticket_id"
+        ).fetchall()
+        assert clean_rows == [
+            ("SYN_SHARED_CONFLICT", "OPEN", "TB_tickets_2025_11.csv"),
+            ("SYN_SHARED_EXACT", "CLOSED", "TB_tickets_2025_11.csv"),
+        ]
+
+        dup_rows = conn.execute(
+            "SELECT ticket_id, COUNT(*) FROM tickets_clean GROUP BY ticket_id HAVING COUNT(*) > 1"
+        ).fetchall()
+        assert dup_rows == []
 
 
-def test_f_run_log_represents_success_failure_and_repeat_attempts_consistently(tmp_path: Path) -> None:
-    """Test F: run_log and orchestration_run_log reflect successes, failures, and repeat attempts."""
+def test_f_run_log_preserves_attempt_history_and_distinguishes_successful_loads(tmp_path: Path) -> None:
+    """Criterion A & Test F: Preserve attempt history while tracking 1 successful load per month."""
     raw_dir = tmp_path / "raw"
     files = _create_twelve_month_fixtures(raw_dir)[:2]
 
@@ -356,9 +512,14 @@ def test_f_run_log_represents_success_failure_and_repeat_attempts_consistently(t
             """
         ).fetchall()
 
-    # Existing run_log only holds the 2 committed ingest_month_file runs.
+    # Primary loader run_log only holds the 2 committed ingest_month_file runs.
     assert len(run_log_rows) == 2
     run_ids_in_loader_log = {row[0] for row in run_log_rows}
+
+    # Attempt history preserves all 4 records (2 SUCCESS, 1 FAILED, 1 SKIPPED_ALREADY_LOADED).
+    assert len(orch_rows) == 4
+    successful_months = [r[0] for r in orch_rows if r[2] in ("SUCCESS", "RELOADED")]
+    assert sorted(successful_months) == ["2025-11", "2025-12"]
 
     statuses_by_month = [(r[0], r[2], r[3], r[4]) for r in orch_rows]
     assert any(
@@ -433,17 +594,40 @@ def test_g_failure_recovery_does_not_corrupt_prior_months_or_mark_failed_complet
     assert get_table_row_counts(db_path=db_path) == (6, 1)
 
 
-def test_cli_entrypoint_executes_twelve_month_batch_and_returns_zero(tmp_path: Path) -> None:
-    """Verify CLI batch entrypoint executes 12 synthetic files and returns exit code 0."""
+def test_cli_all_dir_ignores_targets_csv_and_enforces_twelve_month_completeness(tmp_path: Path) -> None:
+    """Verify --all-dir narrows to TB_tickets_20*.csv and exits non-zero if months are missing."""
     raw_dir = tmp_path / "raw"
-    _create_twelve_month_fixtures(raw_dir)
+    files = _create_twelve_month_fixtures(raw_dir)
 
+    # Place an unrelated targets CSV in raw_dir; --all-dir must ignore it.
+    pd.DataFrame([{"ISSUE": "NO INTERNET", "HOME_HRS": 24, "BUSINESS_HRS": 4}]).to_csv(
+        raw_dir / "TB_tickets_targets.csv", index=False
+    )
+
+    # Incomplete batch (only 2 files passed) must return non-zero exit code 1.
+    incomplete_exit = orchestrator_main(
+        [
+            "--files",
+            str(files[0]),
+            str(files[1]),
+            "--db",
+            str(tmp_path / "incomplete.duckdb"),
+            "--processed-dir",
+            str(tmp_path / "inc_processed"),
+            "--quarantine-dir",
+            str(tmp_path / "inc_quarantine"),
+        ]
+    )
+    assert incomplete_exit == 1
+
+    # Complete 12-month --all-dir run ignores TB_tickets_targets.csv and exits 0.
+    full_db = tmp_path / "cli.duckdb"
     exit_code = orchestrator_main(
         [
             "--all-dir",
             str(raw_dir),
             "--db",
-            str(tmp_path / "cli.duckdb"),
+            str(full_db),
             "--processed-dir",
             str(tmp_path / "processed"),
             "--quarantine-dir",
@@ -451,3 +635,141 @@ def test_cli_entrypoint_executes_twelve_month_batch_and_returns_zero(tmp_path: P
         ]
     )
     assert exit_code == 0
+
+    with duckdb.connect(str(full_db), read_only=True) as conn:
+        run_log_files = {
+            row[0] for row in conn.execute("SELECT source_file FROM run_log").fetchall()
+        }
+        assert len(run_log_files) == 12
+        assert "TB_tickets_targets.csv" not in run_log_files
+
+
+def test_h_allow_reprocess_november_preserves_december_in_multi_month_db(tmp_path: Path) -> None:
+    """Reprocessing 2025-11 with allow_reprocess=True when 2025-12 is loaded updates Nov and preserves Dec."""
+    raw_dir = tmp_path / "raw"
+    files = _create_twelve_month_fixtures(raw_dir)[:2]
+    nov_file, dec_file = files[0], files[1]
+
+    db_path = tmp_path / "civicpulse.duckdb"
+    processed_dir = tmp_path / "processed"
+    quarantine_dir = tmp_path / "quarantine"
+
+    initial = ingest_twelve_months(
+        files=[nov_file, dec_file],
+        db_path=db_path,
+        processed_dir=processed_dir,
+        quarantine_dir=quarantine_dir,
+    )
+    assert initial.months_succeeded == ("2025-11", "2025-12")
+    assert initial.total_clean_rows_in_db == 4
+
+    with duckdb.connect(str(db_path), read_only=True) as conn:
+        dec_snapshot_before = conn.execute(
+            """
+            SELECT ticket_id, created_at, closed_at, issue_category, area, state, source_file, loaded_at
+            FROM tickets_clean
+            WHERE ticket_month = '2025-12'
+            ORDER BY ticket_id
+            """
+        ).fetchall()
+
+    # Update November's file (e.g., ticket resolved + one new November ticket) and reprocess only Nov.
+    pd.DataFrame(
+        [
+            _make_ticket_row("SYN_202511_01", "10-11-2025 09:30", "10-11-2025 13:45", area="EDAPPALLY", state="CLOSED"),
+            _make_ticket_row("SYN_202511_02", "15-11-2025 11:00", "15-11-2025 14:00", issue="LINK DOWN", area="", state="CLOSED"),
+            _make_ticket_row("SYN_202511_03", "20-11-2025 10:00", "", issue="ONT FAULT", area="KALOOR", state="OPEN"),
+        ]
+    ).to_csv(nov_file, index=False)
+
+    reprocess = ingest_twelve_months(
+        files=[nov_file],
+        db_path=db_path,
+        processed_dir=processed_dir,
+        quarantine_dir=quarantine_dir,
+        allow_reprocess=True,
+    )
+
+    assert reprocess.months_reloaded == ("2025-11",)
+    assert reprocess.months_failed == ()
+    assert reprocess.total_exact_duplicate_keys_blocked == 0
+    assert reprocess.total_conflicting_duplicate_keys_blocked == 0
+    assert reprocess.total_clean_rows_in_db == 5
+
+    with duckdb.connect(str(db_path), read_only=True) as conn:
+        dec_snapshot_after = conn.execute(
+            """
+            SELECT ticket_id, created_at, closed_at, issue_category, area, state, source_file, loaded_at
+            FROM tickets_clean
+            WHERE ticket_month = '2025-12'
+            ORDER BY ticket_id
+            """
+        ).fetchall()
+        assert dec_snapshot_after == dec_snapshot_before
+
+        nov_rows = conn.execute(
+            "SELECT ticket_id, state FROM tickets_clean WHERE ticket_month = '2025-11' ORDER BY ticket_id"
+        ).fetchall()
+        assert nov_rows == [
+            ("SYN_202511_01", "CLOSED"),
+            ("SYN_202511_02", "CLOSED"),
+            ("SYN_202511_03", "OPEN"),
+        ]
+
+
+def test_i_same_batch_cross_month_collision_loads_first_and_blocks_second(tmp_path: Path) -> None:
+    """In a single batch against an empty DB, the first month loads and the colliding second is blocked."""
+    raw_dir = tmp_path / "raw"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+
+    nov_file = raw_dir / "TB_tickets_2025_11.csv"
+    dec_file = raw_dir / "TB_tickets_2025_12.csv"
+
+    pd.DataFrame(
+        [
+            _make_ticket_row("SYN_BATCH_COLLIDE", "28-11-2025 10:00", "", state="OPEN"),
+            _make_ticket_row("SYN_BATCH_NOV_02", "29-11-2025 11:00", "29-11-2025 13:00", state="CLOSED"),
+        ]
+    ).to_csv(nov_file, index=False)
+    pd.DataFrame(
+        [
+            _make_ticket_row("SYN_BATCH_COLLIDE", "01-12-2025 09:00", "01-12-2025 12:00", state="CLOSED"),
+            _make_ticket_row("SYN_BATCH_DEC_02", "05-12-2025 10:00", "", state="OPEN"),
+        ]
+    ).to_csv(dec_file, index=False)
+
+    db_path = tmp_path / "empty_start.duckdb"
+    summary = ingest_twelve_months(
+        # Supply in reverse order to verify canonical ordering loads 2025-11 first and blocks 2025-12.
+        files=[dec_file, nov_file],
+        db_path=db_path,
+        processed_dir=tmp_path / "processed",
+        quarantine_dir=tmp_path / "quarantine",
+    )
+
+    assert summary.months_succeeded == ("2025-11",)
+    assert summary.months_failed == ("2025-12",)
+    assert summary.total_conflicting_duplicate_keys_blocked == 1
+    assert summary.total_clean_rows_in_db == 2
+
+    by_month = {r.reporting_month: r for r in summary.results}
+    assert by_month["2025-11"].status == "SUCCESS"
+    assert by_month["2025-12"].status == "FAILED"
+    assert by_month["2025-12"].conflicting_duplicate_keys == ("SYN_BATCH_COLLIDE",)
+
+    with duckdb.connect(str(db_path), read_only=True) as conn:
+        run_log_files = [row[0] for row in conn.execute("SELECT source_file FROM run_log").fetchall()]
+        assert run_log_files == ["TB_tickets_2025_11.csv"]
+
+        clean_rows = conn.execute(
+            "SELECT ticket_id, state, source_file FROM tickets_clean ORDER BY ticket_id"
+        ).fetchall()
+        assert clean_rows == [
+            ("SYN_BATCH_COLLIDE", "OPEN", "TB_tickets_2025_11.csv"),
+            ("SYN_BATCH_NOV_02", "CLOSED", "TB_tickets_2025_11.csv"),
+        ]
+
+        dup_rows = conn.execute(
+            "SELECT ticket_id, COUNT(*) FROM tickets_clean GROUP BY ticket_id HAVING COUNT(*) > 1"
+        ).fetchall()
+        assert dup_rows == []

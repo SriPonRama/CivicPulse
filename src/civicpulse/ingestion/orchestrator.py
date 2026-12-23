@@ -25,9 +25,10 @@ from civicpulse.ingestion.loader import (
     get_table_row_counts,
     ingest_month_file,
 )
-from civicpulse.validation.rules import parse_timestamp
+from civicpulse.validation.rules import parse_timestamp, validate_tickets_dataframe
 
 REQUIRED_RAW_COLUMNS = frozenset({"TICKET_ID", "CREATED", "ISSUE", "STATE", "CUST_ID"})
+DEFAULT_FILE_GLOB = "TB_tickets_20*.csv"
 EXPECTED_REPORTING_MONTHS: tuple[str, ...] = (
     "2025-11",
     "2025-12",
@@ -41,6 +42,20 @@ EXPECTED_REPORTING_MONTHS: tuple[str, ...] = (
     "2026-08",
     "2026-09",
     "2026-10",
+)
+
+_BUSINESS_COMPARE_COLUMNS: tuple[str, ...] = (
+    "created_at",
+    "closed_at",
+    "issue_category",
+    "issue_raw",
+    "area",
+    "state",
+    "channel",
+    "customer_id",
+    "plan_group",
+    "plan_raw",
+    "ticket_month",
 )
 
 _MONTH_FORMAT_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
@@ -87,6 +102,8 @@ class MonthExecutionResult:
     rows_set_aside: int
     duration_sec: float
     error_message: str | None = None
+    exact_duplicate_keys: tuple[str, ...] = ()
+    conflicting_duplicate_keys: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -109,14 +126,18 @@ class BatchIngestSummary:
     total_rows_set_aside: int
     total_clean_rows_in_db: int
     total_quarantine_rows_in_db: int
-    cross_file_duplicate_keys_overwritten: int
+    total_exact_duplicate_keys_blocked: int
+    total_conflicting_duplicate_keys_blocked: int
     results: tuple[MonthExecutionResult, ...]
 
     def format_summary(self) -> str:
         """Render a concise, human-readable summary of the batch execution."""
+        completeness = "COMPLETE (12/12)" if not self.missing_reporting_months else (
+            f"INCOMPLETE (missing: {', '.join(self.missing_reporting_months)})"
+        )
         lines = [
             f"Batch ID: {self.batch_id}",
-            f"Files received: {self.files_received} | Duration: {self.duration_sec:.4f}s",
+            f"Files received: {self.files_received} | Duration: {self.duration_sec:.4f}s | Coverage: {completeness}",
             (
                 f"Succeeded: {len(self.months_succeeded)} | "
                 f"Reloaded: {len(self.months_reloaded)} | "
@@ -131,7 +152,8 @@ class BatchIngestSummary:
             (
                 f"DuckDB totals: tickets_clean={self.total_clean_rows_in_db}, "
                 f"tickets_quarantine={self.total_quarantine_rows_in_db}, "
-                f"cross_file_key_overwrites={self.cross_file_duplicate_keys_overwritten}"
+                f"blocked_exact_duplicates={self.total_exact_duplicate_keys_blocked}, "
+                f"blocked_conflicts={self.total_conflicting_duplicate_keys_blocked}"
             ),
             (
                 "Missing expected reporting months: "
@@ -153,7 +175,6 @@ class _InspectedInput:
     source_file: str
     file_sha256: str | None
     reporting_month: str
-    ticket_ids: frozenset[str]
     error_message: str | None = None
 
 
@@ -199,7 +220,6 @@ def _inspect_monthly_input(spec: MonthlyFileSpec) -> _InspectedInput:
             source_file=source_file,
             file_sha256=None,
             reporting_month=spec.reporting_month or "UNKNOWN",
-            ticket_ids=frozenset(),
             error_message=f"Invalid explicit reporting_month '{spec.reporting_month}'; expected YYYY-MM.",
         )
 
@@ -209,7 +229,6 @@ def _inspect_monthly_input(spec: MonthlyFileSpec) -> _InspectedInput:
             source_file=source_file,
             file_sha256=None,
             reporting_month=spec.reporting_month or filename_month or "UNKNOWN",
-            ticket_ids=frozenset(),
             error_message=f"Monthly raw CSV not found: {csv_path}",
         )
 
@@ -222,7 +241,6 @@ def _inspect_monthly_input(spec: MonthlyFileSpec) -> _InspectedInput:
             source_file=source_file,
             file_sha256=None,
             reporting_month=spec.reporting_month or filename_month or "UNKNOWN",
-            ticket_ids=frozenset(),
             error_message=f"Failed to read CSV '{source_file}': {type(exc).__name__}: {exc}",
         )
 
@@ -233,7 +251,6 @@ def _inspect_monthly_input(spec: MonthlyFileSpec) -> _InspectedInput:
             source_file=source_file,
             file_sha256=file_sha256,
             reporting_month=spec.reporting_month or filename_month or "UNKNOWN",
-            ticket_ids=frozenset(),
             error_message=f"Missing required raw columns in '{source_file}': {', '.join(missing_cols)}",
         )
 
@@ -242,10 +259,6 @@ def _inspect_monthly_input(spec: MonthlyFileSpec) -> _InspectedInput:
         parsed = parse_timestamp(raw_created)
         if parsed is not None:
             month_counts[parsed.strftime("%Y-%m")] += 1
-
-    ticket_ids = frozenset(
-        tid for tid in (str(val).strip() for val in raw_df["TICKET_ID"]) if tid
-    )
 
     if spec.reporting_month is not None:
         if len(month_counts) == 1:
@@ -256,7 +269,6 @@ def _inspect_monthly_input(spec: MonthlyFileSpec) -> _InspectedInput:
                     source_file=source_file,
                     file_sha256=file_sha256,
                     reporting_month=spec.reporting_month,
-                    ticket_ids=frozenset(),
                     error_message=(
                         f"Reporting month mismatch for '{source_file}': explicit metadata is "
                         f"'{spec.reporting_month}' but CREATED timestamps belong to '{only_data_month}'."
@@ -271,7 +283,6 @@ def _inspect_monthly_input(spec: MonthlyFileSpec) -> _InspectedInput:
                 source_file=source_file,
                 file_sha256=file_sha256,
                 reporting_month=only_data_month,
-                ticket_ids=frozenset(),
                 error_message=(
                     f"Reporting month mismatch for '{source_file}': filename indicates "
                     f"'{filename_month}' but CREATED timestamps belong to '{only_data_month}'."
@@ -288,7 +299,6 @@ def _inspect_monthly_input(spec: MonthlyFileSpec) -> _InspectedInput:
                 source_file=source_file,
                 file_sha256=file_sha256,
                 reporting_month=filename_month or "UNKNOWN",
-                ticket_ids=frozenset(),
                 error_message=(
                     f"Ambiguous reporting month in '{source_file}': CREATED timestamps span "
                     f"multiple months ({observed}) without matching TB_tickets_YYYY_MM.csv filename "
@@ -304,7 +314,6 @@ def _inspect_monthly_input(spec: MonthlyFileSpec) -> _InspectedInput:
                 source_file=source_file,
                 file_sha256=file_sha256,
                 reporting_month="UNKNOWN",
-                ticket_ids=frozenset(),
                 error_message=(
                     f"Unable to determine reporting month for '{source_file}': no valid CREATED "
                     "timestamps and no TB_tickets_YYYY_MM.csv filename or explicit metadata."
@@ -316,7 +325,6 @@ def _inspect_monthly_input(spec: MonthlyFileSpec) -> _InspectedInput:
         source_file=source_file,
         file_sha256=file_sha256,
         reporting_month=resolved_month,
-        ticket_ids=ticket_ids,
     )
 
 
@@ -374,29 +382,103 @@ def _fetch_loaded_state(
     return month_to_file, file_to_month
 
 
-def _count_cross_file_key_collisions(
-    db_path: Path, ticket_ids: frozenset[str], source_file: str
-) -> int:
-    if not ticket_ids or not db_path.exists():
-        return 0
+def _normalize_compare_value(value: object) -> object:
+    if value is None:
+        return None
+    try:
+        if pd.isna(value):
+            return None
+    except TypeError:
+        pass
+    if isinstance(value, pd.Timestamp):
+        return value.tz_localize(None).to_pydatetime() if value.tzinfo else value.to_pydatetime()
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=None)
+    return value
+
+
+def _detect_cross_file_collisions(
+    db_path: Path,
+    csv_path: Path,
+    source_file: str,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """
+    Validate incoming CSV in-memory (read-only) and check for ticket_id collisions
+    against existing records from other source_files in tickets_clean.
+
+    Returns (exact_duplicate_ticket_ids, conflicting_duplicate_ticket_ids).
+    """
+    if not db_path.exists():
+        return (), ()
+
+    raw_df = pd.read_csv(csv_path, dtype=str, keep_default_na=False)
+    validation = validate_tickets_dataframe(raw_df, source_file=source_file)
+    if validation.clean_df.empty:
+        return (), ()
+
+    incoming_df = validation.clean_df[["ticket_id", *_BUSINESS_COMPARE_COLUMNS]].copy()
+
     with duckdb.connect(str(db_path), read_only=True) as conn:
         if not _table_exists(conn, "tickets_clean"):
-            return 0
-        probe_df = pd.DataFrame({"ticket_id": sorted(ticket_ids)})
-        conn.register("_probe_ticket_ids", probe_df)
+            return (), ()
+        probe_df = pd.DataFrame({"ticket_id": sorted(incoming_df["ticket_id"].astype(str).unique())})
+        conn.register("_probe_incoming_ids", probe_df)
         try:
-            rows = conn.execute(
-                """
-                SELECT COUNT(*)
-                FROM tickets_clean tc
-                INNER JOIN _probe_ticket_ids p ON tc.ticket_id = p.ticket_id
+            existing_rows = conn.execute(
+                f"""
+                SELECT tc.ticket_id, {", ".join(f"tc.{col}" for col in _BUSINESS_COMPARE_COLUMNS)}
+                FROM tickets_clean AS tc
+                INNER JOIN _probe_incoming_ids AS p
+                    ON tc.ticket_id = p.ticket_id
                 WHERE tc.source_file <> ?
+                ORDER BY tc.ticket_id
                 """,
                 [source_file],
             ).fetchall()
         finally:
-            conn.unregister("_probe_ticket_ids")
-        return int(rows[0][0])
+            conn.unregister("_probe_incoming_ids")
+
+    if not existing_rows:
+        return (), ()
+
+    incoming_by_id: dict[str, tuple[object, ...]] = {}
+    for _, row in incoming_df.iterrows():
+        tid = str(row["ticket_id"])
+        incoming_by_id[tid] = tuple(_normalize_compare_value(row[col]) for col in _BUSINESS_COMPARE_COLUMNS)
+
+    exact_duplicates: list[str] = []
+    conflicting_duplicates: list[str] = []
+    for db_row in existing_rows:
+        tid = str(db_row[0])
+        existing_sig = tuple(_normalize_compare_value(val) for val in db_row[1:])
+        incoming_sig = incoming_by_id.get(tid)
+        if incoming_sig == existing_sig:
+            exact_duplicates.append(tid)
+        else:
+            conflicting_duplicates.append(tid)
+
+    return tuple(exact_duplicates), tuple(conflicting_duplicates)
+
+
+def _format_collision_error(
+    source_file: str,
+    reporting_month: str,
+    exact_duplicates: tuple[str, ...],
+    conflicting_duplicates: tuple[str, ...],
+) -> str:
+    parts: list[str] = []
+    if exact_duplicates:
+        preview = ", ".join(exact_duplicates[:10])
+        suffix = "..." if len(exact_duplicates) > 10 else ""
+        parts.append(f"exact_duplicates={len(exact_duplicates)} [{preview}{suffix}]")
+    if conflicting_duplicates:
+        preview = ", ".join(conflicting_duplicates[:10])
+        suffix = "..." if len(conflicting_duplicates) > 10 else ""
+        parts.append(f"conflicting_duplicates={len(conflicting_duplicates)} [{preview}{suffix}]")
+    return (
+        f"Cross-month/cross-file ticket_id collision detected for '{source_file}' ({reporting_month}); "
+        f"blocked before loader to preserve existing business records ({'; '.join(parts)})."
+    )
 
 
 def _record_orchestration_attempt(
@@ -571,11 +653,62 @@ def ingest_twelve_months(
     # Canonical execution order makes batch outputs deterministic regardless of caller input order.
     ready_to_ingest.sort(key=lambda entry: (entry.reporting_month, entry.source_file))
 
-    cross_file_overwrites = 0
+    total_exact_blocked = 0
+    total_conflicts_blocked = 0
+
     for item in ready_to_ingest:
         is_reload = item.reporting_month in loaded_month_to_file
-        collisions = _count_cross_file_key_collisions(db_path, item.ticket_ids, item.source_file)
         attempt_started = time.perf_counter()
+
+        try:
+            exact_dups, conflicts = _detect_cross_file_collisions(
+                db_path=db_path,
+                csv_path=item.spec.path,
+                source_file=item.source_file,
+            )
+        except Exception as exc:
+            res = MonthExecutionResult(
+                attempt_id=f"att_{uuid.uuid4().hex[:12]}",
+                source_file=item.source_file,
+                reporting_month=item.reporting_month,
+                status="FAILED",
+                run_id=None,
+                rows_read=0,
+                rows_loaded=0,
+                rows_set_aside=0,
+                duration_sec=round(time.perf_counter() - attempt_started, 4),
+                error_message=f"{type(exc).__name__}: {exc}",
+            )
+            _record_orchestration_attempt(db_path, batch_id, res, item.file_sha256)
+            results.append(res)
+            continue
+
+        if exact_dups or conflicts:
+            total_exact_blocked += len(exact_dups)
+            total_conflicts_blocked += len(conflicts)
+            res = MonthExecutionResult(
+                attempt_id=f"att_{uuid.uuid4().hex[:12]}",
+                source_file=item.source_file,
+                reporting_month=item.reporting_month,
+                status="FAILED",
+                run_id=None,
+                rows_read=0,
+                rows_loaded=0,
+                rows_set_aside=0,
+                duration_sec=round(time.perf_counter() - attempt_started, 4),
+                error_message=_format_collision_error(
+                    source_file=item.source_file,
+                    reporting_month=item.reporting_month,
+                    exact_duplicates=exact_dups,
+                    conflicting_duplicates=conflicts,
+                ),
+                exact_duplicate_keys=exact_dups,
+                conflicting_duplicate_keys=conflicts,
+            )
+            _record_orchestration_attempt(db_path, batch_id, res, item.file_sha256)
+            results.append(res)
+            continue
+
         try:
             summary: IngestSummary = ingest_month_file(
                 csv_path=item.spec.path,
@@ -600,7 +733,6 @@ def ingest_twelve_months(
             results.append(res)
             continue
 
-        cross_file_overwrites += collisions
         status = "RELOADED" if is_reload else "SUCCESS"
         loaded_month_to_file[item.reporting_month] = item.source_file
         loaded_file_to_month[item.source_file] = item.reporting_month
@@ -657,7 +789,8 @@ def ingest_twelve_months(
         total_rows_set_aside=sum(r.rows_set_aside for r in results),
         total_clean_rows_in_db=total_clean,
         total_quarantine_rows_in_db=total_quarantine,
-        cross_file_duplicate_keys_overwritten=cross_file_overwrites,
+        total_exact_duplicate_keys_blocked=total_exact_blocked,
+        total_conflicting_duplicate_keys_blocked=total_conflicts_blocked,
         results=tuple(results),
     )
 
@@ -675,7 +808,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--all-dir",
         type=Path,
-        help="Directory containing monthly CSV files (*.csv)",
+        help=f"Directory containing monthly CSV files matching {DEFAULT_FILE_GLOB}",
     )
     parser.add_argument("--db", type=Path, default=DEFAULT_DB_PATH)
     parser.add_argument("--processed-dir", type=Path, default=DEFAULT_PROCESSED_DIR)
@@ -693,10 +826,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.all_dir:
         if not args.all_dir.exists() or not args.all_dir.is_dir():
             parser.error(f"--all-dir does not exist or is not a directory: {args.all_dir}")
-        input_files.extend(sorted(args.all_dir.glob("*.csv")))
+        input_files.extend(sorted(args.all_dir.glob(DEFAULT_FILE_GLOB)))
 
     if not input_files:
-        parser.error("Provide --files <path ...> and/or --all-dir <directory>")
+        parser.error("Provide --files <path ...> and/or --all-dir <directory> containing monthly ticket CSVs")
 
     summary = ingest_twelve_months(
         files=input_files,
@@ -706,7 +839,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         allow_reprocess=args.allow_reprocess,
     )
     print(summary.format_summary())
-    return 1 if summary.months_failed else 0
+    return 1 if (summary.months_failed or summary.missing_reporting_months) else 0
 
 
 if __name__ == "__main__":
