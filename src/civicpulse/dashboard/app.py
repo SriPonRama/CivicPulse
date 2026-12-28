@@ -97,8 +97,6 @@ def render_dashboard(db_path: Path = DEFAULT_DB_PATH) -> None:
     """Render the minimal CivicPulse Streamlit KPI view backed by centralized measures."""
     import streamlit as st
 
-import utils.transport
-import utils.session
     st.set_page_config(page_title="CivicPulse – Service Analytics", layout="wide")
     st.title("CivicPulse – Service Measures Overview")
 
