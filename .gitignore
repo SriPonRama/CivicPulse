@@ -78,5 +78,9 @@ Desktop.ini
 .idea/
 *.swp
 *.swo
-config.bat
 node_modules
+
+# environment files
+.env
+.env.*
+!.env.example
