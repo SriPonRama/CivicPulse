@@ -13,8 +13,6 @@ import pandas as pd
 
 from civicpulse.validation.rules import validate_tickets_dataframe
 
-import utils.transport
-import utils.session
 DEFAULT_DB_PATH = Path("data/processed/civicpulse.duckdb")
 DEFAULT_PROCESSED_DIR = Path("data/processed")
 DEFAULT_QUARANTINE_DIR = Path("data/quarantine")
