@@ -25,6 +25,7 @@ RUN python -m pip install --upgrade pip \
 # Copy non-sensitive project files selectively (never bake data/ or secrets)
 COPY pytest.ini ./
 COPY config/ ./config/
+COPY scripts/ ./scripts/
 COPY sql/ ./sql/
 COPY src/ ./src/
 COPY tests/ ./tests/
